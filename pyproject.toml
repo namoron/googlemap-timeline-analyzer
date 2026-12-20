@@ -1,5 +1,5 @@
 [project]
-name = "googlemap-timeline-ans"
+name = "googlemap-timeline-analyzer"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"

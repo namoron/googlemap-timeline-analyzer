@@ -1,4 +1,4 @@
-# googlemap-timeline-ans
+# googlemap-timeline-analyzer
 
 Google マップのタイムラインのデータから、指定した期間に東京都調布市にいた日数や泊数を集計するスクリプトです。
 
