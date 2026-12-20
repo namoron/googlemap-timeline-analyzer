@@ -3,14 +3,16 @@
 指定期間のデータを分析:
 - 全日数中、調布市にいた日数
 - 1日の平均滞在時間
+- 調布市に泊まった回数
 """
 
 import json
 import sys
 import io
-from datetime import datetime, time, timedelta, date
+from datetime import datetime, time, timedelta, timezone, date
 from collections import defaultdict
 import re
+from bisect import bisect_right
 
 # Windowsでの文字化け対策
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -83,6 +85,72 @@ def split_by_day(start: datetime, end: datetime):
         piece_end = min(end, next_midnight)
         yield current.date(), (piece_end - current).total_seconds() / 60
         current = piece_end
+
+
+# 泊まりの判定時刻（日本時間の午前3時）
+JST = timezone(timedelta(hours=9))
+NIGHT_CHECK_TIME = time(3, tzinfo=JST)
+
+
+def count_nights(segments: list, start_date: date, end_date: date):
+    """
+    調布市に泊まった夜を数える（日付は夜の側。4/1の夜は4/2の午前3時で判定）
+
+    午前3時の滞在記録があればその場所で判定し、
+    なければ午前3時以前の最後の位置データ（滞在・移動の発着点・経路の点）で判定する。
+    位置データが午前3時まで届いていない夜は数えない。
+
+    戻り値: (滞在記録で判定した夜のリスト, 最後の位置で判定した夜のリスト)
+    """
+    visits = []  # (開始, 終了, 調布内か)
+    points = []  # (時刻, 調布内か)
+
+    def add_point(time_str, latlng_str):
+        t = parse_timestamp(time_str)
+        coords = parse_latlng(latlng_str)
+        if t and coords:
+            points.append((t, is_in_chofu(*coords)))
+
+    for seg in segments:
+        visit = seg.get("visit")
+        if visit and visit.get("hierarchyLevel", 0) == 0:
+            latlng_str = visit.get("topCandidate", {}).get("placeLocation", {}).get("latLng")
+            coords = parse_latlng(latlng_str)
+            start_time = parse_timestamp(seg.get("startTime"))
+            end_time = parse_timestamp(seg.get("endTime"))
+            if coords and start_time and end_time:
+                visits.append((start_time, end_time, is_in_chofu(*coords)))
+                add_point(seg["startTime"], latlng_str)
+                add_point(seg["endTime"], latlng_str)
+
+        activity = seg.get("activity")
+        if activity:
+            add_point(seg.get("startTime"), activity.get("start", {}).get("latLng"))
+            add_point(seg.get("endTime"), activity.get("end", {}).get("latLng"))
+
+        for point in seg.get("timelinePath", []):
+            add_point(point.get("time"), point.get("point"))
+
+    points.sort(key=lambda p: p[0])
+    times = [p[0] for p in points]
+
+    by_visit, by_last_point = [], []
+    night = start_date
+    while night <= end_date and times:
+        check = datetime.combine(night + timedelta(days=1), NIGHT_CHECK_TIME)
+        if check > times[-1]:
+            break
+        at_check = [inside for start, end, inside in visits if start <= check < end]
+        if at_check:
+            if any(at_check):
+                by_visit.append(night)
+        else:
+            i = bisect_right(times, check)
+            if i and points[i - 1][1]:
+                by_last_point.append(night)
+        night += timedelta(days=1)
+
+    return by_visit, by_last_point
 
 
 def analyze_timeline(json_path: str, start_date: date, end_date: date):
@@ -201,6 +269,9 @@ def analyze_timeline(json_path: str, start_date: date, end_date: date):
     
     max_consecutive, streak_start, streak_end = calc_max_consecutive(set(chofu_days.keys()))
     
+    nights_by_visit, nights_by_last_point = count_nights(segments, start_date, end_date)
+    nights = sorted(nights_by_visit + nights_by_last_point)
+    
     # 結果表示
     print("\n" + "=" * 60)
     print(f"[RESULT] 調布市 タイムライン分析結果")
@@ -218,6 +289,13 @@ def analyze_timeline(json_path: str, start_date: date, end_date: date):
     if max_consecutive > 0:
         print(f"\n[連続] 最大連続訪問日数: {max_consecutive} 日")
         print(f"       期間: {streak_start} 〜 {streak_end}")
+    
+    # 泊数
+    print(f"\n[泊数] 調布市に泊まった回数: {len(nights)} 回")
+    print(f"       午前3時の滞在記録で判定: {len(nights_by_visit)} 回 / 最後の位置で判定: {len(nights_by_last_point)} 回")
+    for night in nights:
+        mark = " (最後の位置で判定)" if night in nights_by_last_point else ""
+        print(f"   {night}{mark}")
     
     # 訪問タイプ別の集計
     print("\n[訪問タイプ別集計]")
@@ -263,7 +341,8 @@ def analyze_timeline(json_path: str, start_date: date, end_date: date):
         "total_chofu_minutes": total_chofu_minutes,
         "avg_stay_per_day": avg_stay_per_visit_day,
         "daily_breakdown": dict(chofu_days),
-        "visits": chofu_visits
+        "visits": chofu_visits,
+        "nights": nights
     }
 
 
