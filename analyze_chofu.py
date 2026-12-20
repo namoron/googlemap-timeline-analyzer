@@ -8,7 +8,7 @@
 import json
 import sys
 import io
-from datetime import datetime, timedelta, date
+from datetime import datetime, time, timedelta, date
 from collections import defaultdict
 import re
 
@@ -69,6 +69,22 @@ def is_in_range(dt: datetime, start_date: date, end_date: date) -> bool:
     return start_date <= dt.date() <= end_date
 
 
+def split_by_day(start: datetime, end: datetime):
+    """
+    期間を0時で区切り、(日付, 分) を順に返す（日付は開始時刻のタイムゾーン基準）
+    """
+    if start.tzinfo:
+        end = end.astimezone(start.tzinfo)
+    current = start
+    while current < end:
+        next_midnight = datetime.combine(
+            current.date() + timedelta(days=1), time(), current.tzinfo
+        )
+        piece_end = min(end, next_midnight)
+        yield current.date(), (piece_end - current).total_seconds() / 60
+        current = piece_end
+
+
 def analyze_timeline(json_path: str, start_date: date, end_date: date):
     """
     タイムラインデータを分析
@@ -98,11 +114,12 @@ def analyze_timeline(json_path: str, start_date: date, end_date: date):
             continue
         
         # アクティブな日として記録
-        current = start_time
-        while current <= end_time:
-            if is_in_range(current, start_date, end_date):
-                all_days_in_range.add(current.date())
-            current += timedelta(days=1)
+        day_minutes = [
+            (day, minutes)
+            for day, minutes in split_by_day(start_time, end_time)
+            if start_date <= day <= end_date
+        ]
+        all_days_in_range.update(day for day, _ in day_minutes)
         
         # 訪問データがある場合（hierarchyLevel 0 のみカウントして重複を避ける）
         if "visit" in seg:
@@ -119,11 +136,12 @@ def analyze_timeline(json_path: str, start_date: date, end_date: date):
             if latlng_str:
                 coords = parse_latlng(latlng_str)
                 if coords and is_in_chofu(*coords):
-                    duration_minutes = (end_time - start_time).total_seconds() / 60
-                    
-                    # 滞在開始日に全滞在時間をカウント
-                    if is_in_range(start_time, start_date, end_date):
-                        chofu_days[start_time.date()] += duration_minutes
+                    # 日をまたぐ滞在は日ごとに分けてカウント（期間外は除く）
+                    for day, minutes in day_minutes:
+                        chofu_days[day] += minutes
+                    duration_minutes = sum(minutes for _, minutes in day_minutes)
+                    if not day_minutes:
+                        continue
                     
                     chofu_visits.append({
                         "start": start_time,
